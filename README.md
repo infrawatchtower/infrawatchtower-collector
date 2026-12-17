@@ -1,8 +1,5 @@
 # InfraWatchtower Collector
 
-[![Release](https://img.shields.io/badge/Download-latest-green)](https://github.com/infrawatchtower/infrawatchtower-server/pkgs/container/infrawatchtower-server/)
-[![License](https://img.shields.io/badge/Licence-MIT-yellow)](LICENSE)
-
 The collector uploads schema-version-1 JSON snapshots over SFTP for ingestion by InfraWatch. Run it on the Linux host whose CPU, memory, network counters, and disks you want to monitor.
 
 ## Docker Compose configuration
