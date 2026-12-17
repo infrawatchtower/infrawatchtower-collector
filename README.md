@@ -53,7 +53,7 @@ services:
       HOST_ID: "" # Host ID
       HOST_HOSTNAME: "" # Hostname
       INTERVAL_SECONDS: 3600 # Export interval in seconds (1 hour)
-      DOCKER_SOCKET=/var/run/docker.sock
+      DOCKER_SOCKET: "/var/run/docker.sock"
 ```
 By default, the collector reports host metrics only. To include Docker container summaries, set `DOCKER_SOCKET=/var/run/docker.sock` and `DOCKER_GID` to the socket's group ID in `docker/.env`, then run:
 
