@@ -26,6 +26,7 @@ PSEUDO_FILESYSTEMS = {
     "debugfs",
     "devpts",
     "devtmpfs",
+    "efivarfs",
     "fusectl",
     "hugetlbfs",
     "mqueue",
@@ -130,6 +131,7 @@ def collect_disks():
                 normalized in seen_mounts
                 or normalized == "/snap"
                 or normalized.startswith("/snap/")
+                or normalized == "/sys/firmware/efi/efivars"
                 or filesystem in PSEUDO_FILESYSTEMS
             ):
                 continue
