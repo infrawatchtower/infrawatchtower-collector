@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect host metrics and upload InfraWatch JSON snapshots over SFTP."""
+"""Collect host metrics and upload InfraWatch JSON snapshots over HTTPS."""
 
 import http.client
 import json
@@ -13,8 +13,9 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
-from urllib.parse import quote
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 import psutil
 
 
@@ -43,6 +44,42 @@ PSEUDO_FILESYSTEMS = {
 HOST_ROOT = "/host"
 HOST_MOUNTS = "/host-proc/1/mounts"
 DOCKER_SOCKET = os.environ.get("DOCKER_SOCKET", "").strip()
+MAX_SOFTWARE_PACKAGES = 500
+APPLICATION_SECTIONS = {
+    "admin",
+    "database",
+    "editors",
+    "httpd",
+    "interpreters",
+    "java",
+    "mail",
+    "net",
+    "php",
+    "python",
+    "ruby",
+    "web",
+    "vcs",
+}
+APPLICATION_PREFIXES = (
+    "apache2",
+    "caddy",
+    "crowdsec",
+    "docker",
+    "fail2ban",
+    "mariadb",
+    "mysql",
+    "nginx",
+    "nodejs",
+    "openssh-server",
+    "php",
+    "podman",
+    "postgresql",
+    "python3",
+    "redis",
+    "ruby",
+    "tomcat",
+    "traefik",
+)
 
 
 def required_env(name):
@@ -60,32 +97,33 @@ def safe_host_id(value):
 
 
 def configuration():
-    host = required_env("SFTP_HOST")
-    username = required_env("SFTP_USERNAME")
-    password = required_env("SFTP_PASSWORD")
+    server_url = required_env("SERVER_URL").rstrip("/")
+    upload_token = required_env("UPLOAD_TOKEN")
     host_id = safe_host_id(required_env("HOST_ID"))
     try:
-        port = int(os.environ.get("SFTP_PORT", "22"))
         interval = int(os.environ.get("INTERVAL_SECONDS", "3600"))
     except ValueError as error:
-        raise ValueError("SFTP_PORT and INTERVAL_SECONDS must be integers.") from error
-    if not 1 <= port <= 65535:
-        raise ValueError("SFTP_PORT must be between 1 and 65535.")
+        raise ValueError("INTERVAL_SECONDS must be an integer.") from error
     if interval < 10:
         raise ValueError("INTERVAL_SECONDS must be at least 10.")
-
-    remote_dir = os.environ.get("SFTP_REMOTE_DIR", "/monitor").strip()
-    parts = [part for part in remote_dir.replace("\\", "/").split("/") if part]
-    if any(part in {".", ".."} for part in parts):
-        raise ValueError("SFTP_REMOTE_DIR cannot contain relative path segments.")
+    parsed_url = urlsplit(server_url)
+    if (
+        parsed_url.scheme != "https"
+        or not parsed_url.netloc
+        or parsed_url.path not in ("", "/")
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.query
+        or parsed_url.fragment
+    ):
+        raise ValueError("SERVER_URL must be an HTTPS base URL without credentials, query, or fragment.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", upload_token):
+        raise ValueError("UPLOAD_TOKEN must be a high-entropy URL-safe token of at least 32 characters.")
     return {
-        "host": host,
-        "port": port,
-        "username": username,
-        "password": password,
+        "upload_url": server_url + "/ingest",
+        "upload_token": upload_token,
         "host_id": host_id,
         "interval": interval,
-        "remote_dir": "/" + "/".join(parts),
     }
 
 
@@ -109,6 +147,122 @@ def decode_mount_field(value):
         lambda match: chr(int(match.group(1), 8)),
         value,
     )
+
+
+def read_dpkg_applications(status_path):
+    with open(status_path, encoding="utf-8", errors="replace") as status_file:
+        content = status_file.read()
+
+    installed = {}
+    for paragraph in re.split(r"\n\s*\n", content):
+        fields = {}
+        for line in paragraph.splitlines():
+            if line and not line[0].isspace() and ":" in line:
+                key, value = line.split(":", 1)
+                fields[key] = value.strip()
+        name = fields.get("Package", "")
+        version = fields.get("Version", "")
+        section = fields.get("Section", "").split("/")[-1]
+        if (
+            fields.get("Status") == "install ok installed"
+            and name
+            and version
+            and (section in APPLICATION_SECTIONS or name.startswith(APPLICATION_PREFIXES))
+            and not name.endswith(("-dev", "-dbg", "-doc"))
+        ):
+            installed[name] = version
+    return installed
+
+
+def read_apt_upgrades():
+    chroot = shutil.which("chroot")
+    apt_path = os.path.join(HOST_ROOT, "usr/bin/apt")
+    if not chroot or not os.path.isfile(apt_path):
+        return None
+
+    environment = os.environ.copy()
+    environment["LC_ALL"] = "C"
+    try:
+        result = subprocess.run(
+            [
+                chroot,
+                HOST_ROOT,
+                "/usr/bin/apt",
+                "-o",
+                "Dir::Cache::pkgcache=/dev/null",
+                "-o",
+                "Dir::Cache::srcpkgcache=/dev/null",
+                "list",
+                "--upgradable",
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            check=False,
+            env=environment,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Software update check unavailable: {error}", file=sys.stderr)
+        return None
+    if result.returncode:
+        detail = result.stderr.strip()[:300]
+        print(f"Software update check unavailable: {detail or 'host apt returned an error.'}", file=sys.stderr)
+        return None
+
+    upgrades = {}
+    for line in result.stdout.splitlines():
+        match = re.match(
+            r"^([^/\s]+)(?:/[^ ]+)?\s+([^\s]+)\s+\S+\s+\[upgradable from:\s*([^\]]+)\]$",
+            line.strip(),
+        )
+        if match:
+            upgrades[match.group(1).split(":", 1)[0]] = match.group(2)
+    return upgrades
+
+
+def collect_software():
+    status_path = os.path.join(HOST_ROOT, "var/lib/dpkg/status")
+    if not os.path.isfile(status_path):
+        return "unsupported", []
+
+    try:
+        installed = read_dpkg_applications(status_path)
+    except OSError as error:
+        print(f"Software inventory unavailable: {error}", file=sys.stderr)
+        return "unavailable", []
+
+    upgrades = read_apt_upgrades()
+    packages = []
+    prioritized = sorted(installed, key=lambda name: (not name.startswith(APPLICATION_PREFIXES), name))
+    for name in prioritized[:MAX_SOFTWARE_PACKAGES]:
+        latest_version = upgrades.get(name) if upgrades is not None else None
+        packages.append(
+            {
+                "name": name[:255],
+                "version": installed[name][:255],
+                "latest_version": latest_version[:255] if latest_version else None,
+                "update_status": "available" if latest_version else "up_to_date" if upgrades is not None else "unknown",
+            }
+        )
+    if len(installed) > MAX_SOFTWARE_PACKAGES:
+        print(
+            f"Software inventory limited to {MAX_SOFTWARE_PACKAGES} packages "
+            f"(found {len(installed)} matching installed packages).",
+            file=sys.stderr,
+        )
+    return ("checked" if upgrades is not None else "unknown"), packages
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path):
+        super().__init__("localhost", timeout=5)
+        self.socket_path = socket_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
 
 
 def collect_disks():
@@ -151,17 +305,6 @@ def collect_disks():
                 }
             )
     return results
-
-
-class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path):
-        super().__init__("localhost", timeout=5)
-        self.socket_path = socket_path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.socket_path)
 
 
 def collect_containers():
@@ -351,64 +494,25 @@ def collect_crowdsec(config):
     return collect(config_path)
 
 
-def sftp_url(config, filename):
-    if not filename or "/" in filename or "\\" in filename:
-        raise ValueError("Invalid SFTP filename.")
-    parts = [part for part in PurePosixPath(config["remote_dir"]).parts if part != "/"]
-    remote_path = "/".join(quote(part, safe="") for part in parts + [filename])
-    host = f"[{config['host']}]" if ":" in config["host"] else config["host"]
-    return f"sftp://{host}:{config['port']}/{remote_path}"
-
-
-def curl_config_value(value):
-    if "\r" in value or "\n" in value:
-        raise ValueError("SFTP configuration values cannot contain line breaks.")
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def upload_with_curl(config, data, filename):
-    curl = shutil.which("curl")
-    if curl is None:
-        raise RuntimeError("curl is not installed in the collector image.")
-    curl_config = "\n".join(
-        [
-            f"url = {curl_config_value(sftp_url(config, filename))}",
-            f"user = {curl_config_value(config['username'] + ':' + config['password'])}",
-            'upload-file = "-"',
-            "insecure",
-            "silent",
-            "show-error",
-            "fail",
-            "connect-timeout = 30",
-            "max-time = 120",
-        ]
+def upload_snapshot(config, data):
+    request = Request(
+        config["upload_url"],
+        data=data,
+        headers={
+            "Authorization": f"Bearer {config['upload_token']}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
     )
-    config_path = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix="infrawatchtower-curl-",
-            delete=False,
-        ) as handle:
-            config_path = handle.name
-            handle.write(curl_config)
-        result = subprocess.run(
-            [curl, "--config", config_path],
-            input=data,
-            capture_output=True,
-            timeout=130,
-            check=False,
-        )
-        if result.returncode:
-            detail = result.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"SFTP upload failed (curl exit {result.returncode}): {detail}")
-    finally:
-        if config_path is not None:
-            try:
-                os.unlink(config_path)
-            except FileNotFoundError:
-                pass
+        with urlopen(request, timeout=30) as response:
+            if response.status not in (200, 201):
+                raise RuntimeError(f"HTTPS upload failed with HTTP {response.status}.")
+    except HTTPError as error:
+        raise RuntimeError(f"HTTPS upload failed with HTTP {error.code}.") from error
+    except URLError as error:
+        raise RuntimeError(f"HTTPS upload failed: {error.reason}") from error
 
 
 def collect_snapshot(config):
@@ -417,6 +521,7 @@ def collect_snapshot(config):
         raise RuntimeError("Host network counters are unavailable; run with network_mode: host.")
     ram = psutil.virtual_memory()
     docker_available, containers = collect_containers()
+    software_scan_status, software = collect_software()
     timestamp = datetime.now(timezone.utc).replace(microsecond=0)
     hostname = host_hostname()
     payload = {
@@ -434,6 +539,8 @@ def collect_snapshot(config):
         "disks": collect_disks(),
         "docker_available": docker_available,
         "containers": containers,
+        "software_scan_status": software_scan_status,
+        "software": software,
     }
     filename = f"{config['host_id']}-{timestamp.strftime('%Y%m%dT%H%M%SZ')}.json"
     data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -449,17 +556,17 @@ def main():
     while True:
         started = time.monotonic()
         try:
-            hostname, filename, data = collect_snapshot(config)
-            upload_with_curl(config, data, filename)
-            print(f"Metrics for {hostname} uploaded: {filename}")
+            hostname, _, data = collect_snapshot(config)
+            upload_snapshot(config, data)
+            print(f"Metrics for {hostname} uploaded.")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"Monitoring upload failed: {error}", file=sys.stderr)
         try:
             crowdsec = collect_crowdsec(config)
             if crowdsec:
-                hostname, filename, data = crowdsec
-                upload_with_curl(config, data, filename)
-                print(f"CrowdSec metrics for {hostname} uploaded: {filename}")
+                hostname, _, data = crowdsec
+                upload_snapshot(config, data)
+                print(f"CrowdSec metrics for {hostname} uploaded.")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"CrowdSec metrics upload failed: {error}", file=sys.stderr)
         remaining = config["interval"] - (time.monotonic() - started)
