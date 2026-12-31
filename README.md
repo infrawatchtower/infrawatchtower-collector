@@ -23,6 +23,7 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
+      - /host/tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
       - type: bind
         source: /
@@ -72,7 +73,7 @@ If CrowdSec is installed on the monitored host, the collector detects its `cscli
 
 ## Software inventory
 
-The collector reads installed application packages from the host's dpkg database on Debian/Ubuntu systems. It checks for upgrades using the host's existing APT package metadata; it does not run package upgrades or refresh repository metadata. Update status is reported as available, up to date, or unknown. Systems without a readable dpkg database are reported as unsupported, and unavailable APT metadata is not treated as proof that packages are current. Inventory is capped at 500 matching packages per device.
+The collector reads installed application packages from the host's dpkg database on Debian/Ubuntu systems. It checks for upgrades using the host's existing APT package metadata; it does not run package upgrades or refresh repository metadata. A dedicated tmpfs at `/host/tmp` gives the host's read-only APT query a writable temporary directory inside its chroot. Update status is reported as available, up to date, or unknown. Systems without a readable dpkg database are reported as unsupported, and unavailable APT metadata is not treated as proof that packages are current. Inventory is capped at 500 matching packages per device.
 
 ## Security notes
 

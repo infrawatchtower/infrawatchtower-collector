@@ -2,6 +2,7 @@
 """Collect host metrics and upload InfraWatch JSON snapshots over HTTPS."""
 
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -307,6 +308,21 @@ def collect_disks():
     return results
 
 
+def collect_ip_addresses():
+    addresses = set()
+    for interface_addresses in psutil.net_if_addrs().values():
+        for address in interface_addresses:
+            if address.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            try:
+                ip = ipaddress.ip_address(address.address.split("%", 1)[0])
+            except ValueError:
+                continue
+            if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast):
+                addresses.add(ip.compressed)
+    return sorted(addresses, key=lambda value: (ipaddress.ip_address(value).version, value))[:32]
+
+
 def collect_containers():
     if not DOCKER_SOCKET:
         return False, []
@@ -478,6 +494,7 @@ def collect_crowdsec(config):
             "hostname": hostname,
             "platform": f"{platform.system()} {platform.release()}",
             "collected_at": timestamp.isoformat(),
+            "ip_addresses": collect_ip_addresses(),
             "active_decisions": len(decisions),
             "alerts_total": len(alerts),
             "bouncers_total": len(bouncers),
@@ -536,6 +553,7 @@ def collect_snapshot(config):
         "ram_percent": ram.percent,
         "net_bytes_sent": net.bytes_sent,
         "net_bytes_recv": net.bytes_recv,
+        "ip_addresses": collect_ip_addresses(),
         "disks": collect_disks(),
         "docker_available": docker_available,
         "containers": containers,
